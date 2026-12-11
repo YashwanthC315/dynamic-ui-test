@@ -1,4 +1,4 @@
-# HAI local development: UI, Docker, and OpenAI
+# HAI local development: UI, Docker, and Google Gemini
 
 This guide starts Angular locally and runs the LLM gateway, Redis, Postgres,
 and OpenBao in Docker. It covers the **HAI-LLM / LLM Inference chat screen**,
@@ -13,8 +13,8 @@ Commands use Windows PowerShell. Paths assume this workspace is at
 Browser: http://localhost:4200/hai-ui/llm-inference
   -> Angular development proxy: /api/llm-gateway
   -> Docker LLM gateway: 127.0.0.1:3000
-      -> OpenBao: tenant-scoped OpenAI API key
-      -> OpenAI API: gpt-4o-mini
+      -> OpenBao: tenant-scoped Gemini API key (provider: google)
+      -> Gemini API: gemini-flash-lite-latest
       -> Redis: session cache
       -> Postgres: conversation and usage storage
 ```
@@ -27,10 +27,11 @@ The gateway is itself an API service in `hai-api`. A separate legacy
 - Docker Desktop must be running with Linux containers.
 - Use a supported Node version. This machine has Node `22.23.5` installed
   through `fnm`; the commands below explicitly use it.
-- Have an OpenAI API key and API credits for its organization/project.
-  A ChatGPT subscription does not include API credits.
+- Have a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey)
+  and available API quota for its project.
 - Docker builds and npm installation need internet access.
-- Use test credentials and non-sensitive prompts. OpenAI receives chat content.
+- Use test credentials and non-sensitive prompts. Google receives chat content;
+  free-tier content may be used to improve Google's products.
 - This setup bypasses Kong authentication and fixes the tenant to `local-dev`.
   It is for isolated development, not shared or production deployments.
 - Ports are published only on loopback, but users with Docker access can inspect
@@ -170,7 +171,21 @@ shared database. The deployment's complete bootstrap SQL and indexes are in
 [the gateway migration job](hai-infra/apps/llm-gateway/bootstrap/helm/templates/migration-job.yaml).
 The gateway's `/ready` endpoint checks connectivity, not table existence.
 
-## 4. Store your OpenAI API key in OpenBao
+## 4. Get a Gemini API key and store it in OpenBao
+
+1. Open [Google AI Studio API Keys](https://aistudio.google.com/apikey) and
+   sign in with an eligible Google account.
+2. Create or select a project, complete any required verification, and create
+   an API key.
+3. For free-only validation, confirm the project is on the free tier and do
+   not enable paid billing. Free API access depends on eligibility, model,
+   region, and available quota; creating a key does not guarantee quota.
+4. Copy the key privately. Do not put it in source files or share it in chat.
+
+Check [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) and
+your project's AI Studio limits before testing. The `gemini-flash-lite-latest`
+alias worked with this gateway during setup, but aliases can change their
+underlying model and pricing over time.
 
 Use the same setup terminal. The prompt hides the key:
 
@@ -180,7 +195,7 @@ if (-not $env:LOCAL_BAO_TOKEN) {
 }
 
 $tenant = 'local-dev'
-$secureKey = Read-Host 'Enter your OpenAI API key' -AsSecureString
+$secureKey = Read-Host 'Enter your Gemini API key' -AsSecureString
 $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureKey)
 
 try {
@@ -188,21 +203,24 @@ try {
   $body = @{ data = @{ value = $apiKey } } | ConvertTo-Json -Compress
 
   Invoke-RestMethod -Method Post `
-    -Uri "http://127.0.0.1:18200/v1/secret/data/tenants/$tenant/providers/openai/keys/key-0" `
+    -Uri "http://127.0.0.1:18200/v1/secret/data/tenants/$tenant/providers/google/keys/key-0" `
     -Headers @{ 'X-Vault-Token' = $env:LOCAL_BAO_TOKEN } `
     -ContentType 'application/json' `
     -Body $body `
     -ErrorAction Stop | Out-Null
 
-  Write-Host 'OpenAI key stored successfully.'
+  Write-Host 'Gemini key stored successfully.'
 } finally {
   [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
   Remove-Variable apiKey, body, secureKey -ErrorAction SilentlyContinue
 }
 ```
 
-The tenant is `local-dev`, the provider is `openai`, and the secret field is
-`value`. All three must match the gateway's expected layout.
+The tenant is `local-dev`, the provider is `google` (not `gemini`), and the
+secret field is `value`. All three must match the gateway's expected layout.
+Repeating this step replaces the key at the same alias. The gateway reads it
+on each request, so replacing a key does not require a container restart.
+An existing OpenAI key can remain under its separate provider path.
 
 ## 5. Build and start the LLM gateway
 
@@ -251,22 +269,23 @@ $result = Invoke-RestMethod http://127.0.0.1:3000/v1/models `
   -Headers @{ 'X-Tenant-Id' = 'local-dev' }
 
 $result.providers |
-  Where-Object provider -eq 'openai' |
+  Where-Object provider -eq 'google' |
   Select-Object -ExpandProperty models
 ```
 
-Expected: `ok`, `ready`, and a list of OpenAI models including `gpt-4o-mini`.
+Expected: `ok`, `ready`, and Google models including `gemini-flash-lite-latest`.
 Model discovery confirms an OpenBao key alias exists; it does not prove that
-the key is valid, funded, or authorized for every listed model.
+the key is valid or has quota and access for every listed model.
 
 ### Test an actual completion
 
-This makes a potentially billable OpenAI API request:
+This sends a real request to Google and consumes API quota. If the project
+has paid billing enabled, applicable charges may apply:
 
 ```powershell
 $chatBody = @{
-  provider = 'openai'
-  model = 'gpt-4o-mini'
+  provider = 'google'
+  model = 'gemini-flash-lite-latest'
   messages = @(
     @{ role = 'user'; content = 'Reply with a short hello.' }
   )
@@ -329,8 +348,8 @@ properties with commas:
 
 ```javascript
 llmGateway: {
-  provider: 'openai',
-  model: 'gpt-4o-mini'
+  provider: 'google',
+  model: 'gemini-flash-lite-latest'
 },
 kong: {
   kongBaseUrl: ''
@@ -373,13 +392,13 @@ Open <http://localhost:4200/hai-ui/llm-inference>:
 
 1. Hard-refresh with `Ctrl+Shift+R` to load the runtime configuration.
 2. Click **Check Access**.
-3. Click **Refresh Info** and confirm `openai` appears.
+3. Click **Refresh Info** and confirm `google` appears.
 4. Click **Clear History**.
 5. Uncheck **Stream Response**, send `hi`, and confirm assistant text.
 6. Enable **Stream Response** and confirm a streamed response.
 
 In browser DevTools, the following Console expression should return the
-OpenAI configuration:
+Google Gemini configuration:
 
 ```javascript
 window.HAI_CONFIG?.llmGateway
@@ -388,11 +407,11 @@ window.HAI_CONFIG?.llmGateway
 Expected:
 
 ```javascript
-{ provider: 'openai', model: 'gpt-4o-mini' }
+{ provider: 'google', model: 'gemini-flash-lite-latest' }
 ```
 
-Under Network, `/api/llm-gateway/v1/chat` should send `provider: "openai"`
-and `model: "gpt-4o-mini"`.
+Under Network, `/api/llm-gateway/v1/chat` should send `provider: "google"`
+and `model: "gemini-flash-lite-latest"`.
 
 ## Troubleshooting
 
@@ -432,35 +451,39 @@ tokens and unseal keys; do not share raw OpenBao logs.
 
 ### `PROVIDER_KEY_MISSING` mentions Google
 
-The chat request selected Google while your stored key is under OpenAI.
-Check the runtime config in step 6, hard-refresh the browser, and clear chat
-history. Do not add a Google key merely to work around incorrect selection.
+Check that step 4 succeeded and used tenant `local-dev` and provider `google`.
+A key stored only under `openai` is not used for Google requests.
+If OpenBao restarted, its dev-mode secrets were erased; repeat step 4.
 
 ### `PROVIDER_KEY_MISSING` mentions OpenAI
 
-Check that step 4 succeeded and used tenant `local-dev` and provider `openai`.
-If OpenBao restarted, its dev-mode secrets were erased; repeat step 4.
+For this Gemini setup, an OpenAI request indicates stale or incorrect UI
+configuration. Check step 6, hard-refresh the browser, and clear chat history.
+Confirm the outgoing request selects `google`; do not add an OpenAI key merely
+to work around incorrect provider selection.
 
 ### `Gateway response did not contain assistant text`
 
 ### `Gateway stream ended: error`
 
-These can hide an underlying provider failure. During this setup, a direct SDK
-diagnostic returned:
+These can hide different underlying provider failures. During Gemini setup,
+Google returned HTTP 404 because `gemini-2.5-flash-lite` was no longer available
+to new users. Switching to `gemini-flash-lite-latest` produced successful
+non-streaming and streaming replies through the UI proxy.
+
+Check the outgoing provider/model, then check model access and quota in AI
+Studio. If Google reports exhausted quota, follow the indicated reset/retry
+time. If quota is zero or the project is ineligible, repeated requests and new
+keys for the same project will not fix it. Do not enable billing unless you
+intend to use the paid tier.
+
+The earlier OpenAI test returned:
 
 > You have no credits remaining. Add credits to continue using the API.
 
-For that confirmed cause:
-
-1. Add API credits at
-   <https://platform.openai.com/settings/organization/billing/>.
-2. Confirm the key belongs to the funded organization/project.
-3. Allow time for billing changes to take effect.
-4. Clear UI history and retry without streaming first.
-
-No container restart or key replacement is needed if the same key remains valid.
-These generic UI messages are not proof that every future failure is billing:
-other provider failures can produce the same symptoms.
+That error applied to the OpenAI account, not to Gemini. If you see it after
+switching, verify that the request really uses `google`. Clear UI history and
+test without streaming first after correcting settings.
 
 ### `/ready` fails
 
@@ -512,17 +535,48 @@ The existing [root Compose stack](hai-api/docker-compose.yml) does not start
 the LLM gateway and its dependencies. This guide deliberately starts named
 containers instead.
 
+### Optional hybrid setup: deployed conversational analytics
+
+The current local proxy also routes the analytics agent to the deployed
+environment while preserving local basic chat. To reproduce that split, put
+this entry **before** the broader `/api/llm-gateway` entry:
+
+```json
+"/api/llm-gateway/v1/analytics/agent": {
+  "target": "https://echo.trialrun.net",
+  "secure": true,
+  "changeOrigin": true
+},
+```
+
+Do not add `pathRewrite` or the fixed `local-dev` tenant header to this entry.
+The deployed Kong route expects the full path and supplies identity context
+after authenticating the bearer token from the normal UI login.
+
+Restart `npm start` after editing the proxy, sign in with your authorized
+environment account, and open `/hai-ui/conversational-analytics`.
+Analytics prompts go to the deployed environment. Its gateway uses its own
+server-side model configuration and the key for your authenticated tenant in
+the deployed OpenBao; it does not use your local Gemini key or UI model setting.
+The local chat endpoint `/api/llm-gateway/v1/chat` remains on port 3000.
+
+The deployed endpoint was reachable and returned HTTP 401
+`authentication_required` without credentials. That verifies reachability and
+authentication enforcement, not a successful authenticated analytics run.
+The deployed analytics service, MCP services, data, and model access must still
+be healthy. Do not copy local keys to the shared environment without approval.
+
 Other UI endpoints remain separate:
 
 | UI path | Configured backend | Included here? |
 |---|---|---|
-| `/api/llm-gateway` | Local gateway, port 3000 | Yes |
+| `/api/llm-gateway/v1/analytics/agent` | Deployed gateway via Kong (hybrid setup) | Remote |
+| Other `/api/llm-gateway` paths | Local gateway, port 3000 | Yes |
 | `/api/bank-statement`, `/api/coa` | Local port 5000 | No |
 | `/api/llm`, `/api/credits` | Local port 8000 | No |
 | `/auth`, `/apis` | `https://echo.trialrun.net` | Remote |
 | `/api/vault` | Needs key-management routing and service setup | No |
 
 The UI Vault page is not connected to this local OpenBao by these steps.
-Keys are written directly in step 4. Other screens, including conversational
-analytics and the agent harness, can require additional services and identity
-headers beyond this chat setup.
+Keys are written directly in step 4. Other screens, including the agent
+harness, can require additional services beyond this chat setup.
